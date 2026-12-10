@@ -161,9 +161,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 	}
 }
 
-// receiveDeposits processes a bounded window of sends to the vault. The
-// deposits are credited on the ZVM from the sends. Receiving them lets the
-// vault spend them on NoM.
+// receiveDeposits publishes a receive for every unreceived send to the vault.
+// Discovery and publication are spread across bounded sweeps subject to each
+// token's floor. Receiving lets the vault spend deposits credited on the ZVM.
 func (b *Bridge) receiveDeposits(ctx context.Context) error {
 	cursor, err := b.meta("receive_page")
 	if err != nil {
