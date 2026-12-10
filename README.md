@@ -25,6 +25,12 @@ zvm-bridge -config l2/rollup.json -l1 http://127.0.0.1:45997 \
 | `zvm-bridge withdraw` | withdraw from the ZVM to a NoM address |
 | `GET /status` | vault balances, pending deposits and withdrawals |
 
+Each deposit sweep checks up to four pages of 50 unreceived blocks and
+publishes at most 50 receives before processing withdrawals. The page cursor
+survives restarts and wraps to revisit earlier pages as the queue changes.
+Deposits below the configured token floor wait while payouts are outstanding.
+`deferredDeposits` counts deposits left for later in the last sweep's window.
+
 No node is built in. `withdraw`'s `-l1` and `-eth` default to `NOM_NODE` and
 `ZVM_RPC`; `.env.example` has a local zvm-devnet's.
 
