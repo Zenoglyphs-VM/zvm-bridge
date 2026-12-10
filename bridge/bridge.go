@@ -161,16 +161,30 @@ func (b *Bridge) Run(ctx context.Context) error {
 	}
 }
 
-// receiveDeposits publishes a receive for every unreceived send to the vault.
-// Deposits are credited on the ZVM without this; it is what lets the vault
-// spend them.
+// receiveDeposits processes a bounded window of sends to the vault. The
+// deposits are credited on the ZVM from the sends. Receiving them lets the
+// vault spend them on NoM.
 func (b *Bridge) receiveDeposits(ctx context.Context) error {
-	list, err := b.cfg.L1.UnreceivedBlocks(ctx, b.cfg.Vault.Address(), 0, 50)
+	cursor, err := b.meta("receive_page")
 	if err != nil {
 		return err
 	}
+	if cursor > uint64(^uint32(0)) {
+		return fmt.Errorf("invalid receive page cursor %d", cursor)
+	}
+	blocks, next, err := b.unreceivedWindow(ctx, uint32(cursor))
+	if err != nil {
+		return err
+	}
+	// Save progress before receiving. A failed receive still gives the next
+	// window a turn, including after a restart.
+	if uint64(next) != cursor {
+		if err := b.setMeta("receive_page", uint64(next)); err != nil {
+			return err
+		}
+	}
 	var worth, dust []*znn.AccountBlock
-	for _, blk := range list.List {
+	for _, blk := range blocks {
 		if b.worthReceiving(blk) {
 			worth = append(worth, blk)
 		} else {
@@ -194,8 +208,9 @@ func (b *Bridge) receiveDeposits(ctx context.Context) error {
 			todo = dust
 		}
 	}
+	todo = todo[:min(len(todo), receivePageSize)]
 	b.mu.Lock()
-	b.deferred = len(list.List) - len(todo)
+	b.deferred = len(blocks) - len(todo)
 	b.mu.Unlock()
 
 	for _, blk := range todo {
@@ -208,6 +223,45 @@ func (b *Bridge) receiveDeposits(ctx context.Context) error {
 		b.mu.Unlock()
 	}
 	return nil
+}
+
+const (
+	receivePageSize      = 50
+	receivePagesPerSweep = 4
+)
+
+// unreceivedWindow finishes discovery before publishing any receives so its
+// own writes cannot shift offsets halfway through the scan. Wrapping gives
+// the earlier pages another turn as the list changes between sweeps.
+func (b *Bridge) unreceivedWindow(ctx context.Context, page uint32) ([]*znn.AccountBlock, uint32, error) {
+	visited := make(map[uint32]bool)
+	seen := make(map[znn.Hash]bool)
+	var blocks []*znn.AccountBlock
+	for requests := 0; requests < receivePagesPerSweep && !visited[page]; requests++ {
+		visited[page] = true
+		list, err := b.cfg.L1.UnreceivedBlocks(ctx, b.cfg.Vault.Address(), page, receivePageSize)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(list.List) > receivePageSize {
+			return nil, 0, fmt.Errorf("unreceived page %d exceeded its requested size", page)
+		}
+		for _, block := range list.List {
+			if block == nil {
+				return nil, 0, fmt.Errorf("unreceived page %d contains a nil block", page)
+			}
+			if !seen[block.Hash] {
+				seen[block.Hash] = true
+				blocks = append(blocks, block)
+			}
+		}
+		if len(list.List) == 0 || page == ^uint32(0) || (!list.More && uint64(page+1)*receivePageSize >= list.Count) {
+			page = 0
+		} else {
+			page++
+		}
+	}
+	return blocks, page, nil
 }
 
 // worthReceiving reports whether a deposit clears the floor for its token. A
@@ -515,8 +569,8 @@ type Status struct {
 	VaultBalances map[string]string `json:"vaultBalances"`
 	Unreceived    uint64            `json:"unreceivedDeposits"`
 	Received      uint64            `json:"receivedThisRun"`
-	// Deferred is how many unreceived deposits are below their token's floor
-	// and are waiting for the vault to be otherwise idle (see MinReceive).
+	// Deferred counts deposits left for subsequent sweeps in the last
+	// discovery window, including those waiting on the receive budget.
 	Deferred       int            `json:"deferredDeposits"`
 	Payouts        map[string]int `json:"payouts"`
 	PendingZNN     string         `json:"pendingZNN"`
